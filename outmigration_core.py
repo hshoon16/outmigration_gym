@@ -247,9 +247,9 @@ def make_default_parameter_set(df_city_info, df_hospital_crd):
         'gamma_s': 1.0,
         'sigma_ip': 0.05,
         # 2026-11-24: hospital IPP accuracy and update frequency; coverage remains controlled independently by gamma_c/gamma_s.
-        'alpha_ipp': 0.5,
-        'ipp_interval': 10,
-        'prov_type': 0})
+        'alpha_ipp': 1,
+        'ipp_interval': 1,
+        'prov_type': 2})
     
 class Simulation:
     def __init__(self, parameter_set):
@@ -348,7 +348,20 @@ class Simulation:
         """
         self.set_OHQ()
         self.set_person_initial_perception()
+        self.store_initial_snapshot()
         self.create_Archive()
+
+    def store_initial_snapshot(self):
+        """Store copies of the pre-transition episode state without changing post-transition archives."""
+        # 2026-12-02: preserve a transition-free baseline for scenario and seed comparisons.
+        self.initial_OHQ = self.df_Hospital_info['OQ_objective_quality'].to_numpy(dtype=float).copy()
+        self.initial_population_PHQ = self.arr_population_PHQ.copy()
+        self.initial_population_PRQ = self.arr_population_PRQ.copy()
+        self.initial_population_choice_prob = self.arr_population_choice_prob.copy()
+        self.initial_base_OHQ = self.base_OHQ.copy()
+        self.initial_vor_OHQ = self.vor_OHQ.copy()
+        self.initial_action_OHQ = self.action_OHQ.copy()
+        self.initial_reinvestment_OHQ = self.reinvestment_OHQ.copy()
 
     def create_Cities(self):
         self.arr_City_NM = self.df_city_info.SIDO_NM.values
