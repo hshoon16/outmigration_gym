@@ -273,6 +273,8 @@ class Simulation:
         self.last_PRQ_delta = None
         # 2026-10-08: 실제 관측된 hospital-level PHQ 변화량이다.
         self.last_delta_PHQ = None
+        # 2026-12-02: retain the actual PHQ state immediately before each WOM/recognition/IPP transition for maximum-based PRQ updates.
+        self.phq_before_for_PRQ = None
         # 2026-10-28: PRQ에는 sigma_wom noise를 제외한 hospital PHQ 변화량만 전달한다.
         # 2026-12-02: track the noise-free PHQ change delivered to PRQ, including scheduled hospital-level IPP.
         self.last_delta_PHQ_for_PRQ = np.zeros_like(self.arr_population_PHQ)
@@ -596,6 +598,8 @@ class Simulation:
         self.reinvestment_OHQ.fill(0.0)
         # 2026-12-02: a new episode must permit its own first scheduled IPP update.
         self._last_hospital_ipp_dt = None
+        # 2026-12-02: discard the prior episode's PHQ transition snapshot before creating a new episode.
+        self.phq_before_for_PRQ = None
         # 2026-09-21: dt=0 VOR는 PHQ/OHQ 없이 초기 PRQ와 지역 거리만으로 만든 가상 과거 선택확률을 사용한다.
         self.calculate_virtual_choice_prob()
         self.VOR_effect(self.parameter_set.Q_vmax, dt=0)
@@ -692,31 +696,28 @@ class Simulation:
             raise AssertionError("PHQ-driven PRQ regional choice probabilities must sum to one.")
 
     def update_PRQ_from_PHQ(self, dt=None):
-        """Update mutable PRQ from the sum of changed hospital PHQ values by region."""
+        """Update mutable PRQ from each region's actual before/after maximum PHQ difference."""
         if self.parameter_set.quality_model_version != 'phq_driven_prq':
             return
-        # 2026-10-28: PRQ의 PHQ 경로는 sigma_wom noise를 제외한 병원별 변화량 합만 사용한다.
-        if self.last_delta_PHQ_for_PRQ is None:
-            raise RuntimeError("Noise-free PHQ delta is required before updating PHQ-driven PRQ.")
+        # 2026-12-02: PRQ uses the realized regional maximum-PHQ difference, including Gaussian WOM noise and IPP.
+        # 2026-12-02: use the complete realized PHQ transition, including WOM noise and IPP, rather than an intermediate noise-free delta.
+        if self.phq_before_for_PRQ is None:
+            raise RuntimeError("PHQ state before WOM/IPP is required for maximum-based PRQ updating.")
         previous_PRQ = self.arr_population_PRQ.copy()
         delta_PHQ_by_region = np.zeros((self.num_population, self.num_region))
+        phq_before = self.phq_before_for_PRQ
+        phq_after = self.arr_population_PHQ
         for idx_region, idx_hospitals in enumerate(self.idx_hospital_in_region):
             idx_hospitals = np.asarray(idx_hospitals, dtype=int)
             if len(idx_hospitals) == 0:
                 raise ValueError(
                     f"Cannot update PHQ-driven PRQ: region index {idx_region} has no hospitals."
                 )
-            regional_delta_PHQ = self.last_delta_PHQ_for_PRQ[:, idx_hospitals]
-            updated_hospitals = regional_delta_PHQ != 0.0
-            # No denominator: sum only hospitals whose PHQ changed in this timestep.
-            # 2026-12-02 : mean test
-            # delta_PHQ_by_region[:, idx_region] = np.where(
-            #     updated_hospitals, regional_delta_PHQ, 0.0
-            # ).sum(axis=1)
-            delta_PHQ_by_region[:, idx_region] = np.where(
-                updated_hospitals, regional_delta_PHQ, 0.0
-            ).mean(axis=1)
-        # 2026-12-02: retain the unclipped PHQ-driven increment for diagnostics, then enforce the [0, 4] PRQ scale.
+            # 2026-12-02: compare regional maxima before and after the full transition; do not take the maximum hospital-level delta.
+            max_before = phq_before[:, idx_hospitals].max(axis=1)
+            max_after = phq_after[:, idx_hospitals].max(axis=1)
+            delta_PHQ_by_region[:, idx_region] = max_after - max_before
+        # 2026-12-02: retain the unclipped maximum-PHQ increment for diagnostics, then enforce the [0, 4] PRQ scale.
         self.last_PRQ_delta = self.parameter_set.eta_PRQ_from_PHQ * delta_PHQ_by_region
         self.arr_population_PRQ[:] = np.clip(
             previous_PRQ + self.last_PRQ_delta,
@@ -1310,6 +1311,9 @@ class Simulation:
         self.investment_effect(hospital_action, dt)
         self.reinvestment_OHQ[:] = self.action_OHQ
         self.update_total_OHQ()
+        # 2026-12-02: snapshot PHQ before WOM, recognition, Gaussian WOM noise, and IPP for the realized maximum-PHQ PRQ update.
+        if self.parameter_set.quality_model_version == 'phq_driven_prq':
+            self.phq_before_for_PRQ = self.arr_population_PHQ.copy()
         self.update_WOM_all(dt)
 
         if self.parameter_set.prov_type > 0:
