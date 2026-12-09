@@ -185,16 +185,10 @@ def make_default_parameter_set(df_city_info, df_hospital_crd):
         # 2026-12-02: product OHQ spans [1, 4], while PHQ/PRQ use the shared [0, 4] perception scale.
         'max_quality': 4.0,
         'min_quality': 0.0,
-        'dict_parameter_initial_OHQ': {
-            # 2026-09-21: 기존 region-choice calibration에 맞춰 YN 초기 PRQ를 2.56으로 유지한다.
-            'SM': 2.90, 'YN': 2.56, 'HN': 2.31, 'CC': 2.07, 'GW': 2.31,
-        },
         'dict_parameter_initial_PRQ': {
             # 2026-12-02: add a common one-point level shift so relative regional-choice calibration is unchanged.
             'SM': 1.90, 'YN': 1.56, 'HN': 1.31, 'CC': 1.07, 'GW': 1.31,
         },
-        # 2026-10-08: legacy mode와 분리된 PHQ-driven PRQ 실험 모드의 기본 설정이다.
-        'quality_model_version': 'phq_driven_prq', # default, phq_driven_prq
         # 2026-10-08: PHQ-driven PRQ의 immutable calibrated baseline이다.
         'dict_parameter_phq_driven_PRQ': {
             # 2026-12-02: immutable PHQ-driven PRQ baseline on the new [0, 4] quality scale.
@@ -215,9 +209,6 @@ def make_default_parameter_set(df_city_info, df_hospital_crd):
         # 2026-09-18: 기본 VOR 최대 효과와 half-saturation 기준(실제 적용 시 병원 수로 재계산)
         'Q_vmax' : 1.0,
         'S_half' : 1 / 47,
-        # 2026-09-21: 병원별 고정 base OHQ를 calibrated 초기 PRQ 주변에서 생성하는 표준편차
-        'sigma_base_OHQ': 0.02,
-
         # 2026-10-01: 병원 투자 action의 지연된 품질개선 효과 parameters
         # 현재 action을 포함한 최근 action_effect_K개 timestep을 inverse-gamma 가중합한다.
         'action_effect_K': 10,
@@ -225,7 +216,6 @@ def make_default_parameter_set(df_city_info, df_hospital_crd):
         'action_inv_gamma_beta': 8.0,
         'Q_amax': 1.0,
 
-        'sigma_OHQ': 0.02,
         'sigma_PHQ': 0.02,
         'sigma_PRQ': 0.02,
         'beta_PQ': 10.62,
@@ -267,36 +257,22 @@ class Simulation:
         self.arr_population_PRQ = np.full((self.num_population,len(self.parameter_set.dict_parameter_initial_PRQ)), -1.0)
         self.arr_population_choice_prob = np.zeros((self.num_population,self.num_hospital))  # [2026-09-07 calculate choice probability]: Simulation-level choice probability 공유 배열
         self.arr_population_CancerOrNot = np.full(self.num_population, False)
-        # 2026-10-08: calibrated initial PRQ는 immutable baseline, arr_population_PRQ는 mutable state다.
         self.arr_population_initial_PRQ = None
         self.arr_population_choice_prob_region_by_region = None
         self.last_PRQ_delta = None
-        # 2026-10-08: 실제 관측된 hospital-level PHQ 변화량이다.
         self.last_delta_PHQ = None
         # 2026-12-02: retain the actual PHQ state immediately before each WOM/recognition/IPP transition for maximum-based PRQ updates.
         self.phq_before_for_PRQ = None
-        # 2026-10-28: PRQ에는 sigma_wom noise를 제외한 hospital PHQ 변화량만 전달한다.
-        # 2026-12-02: track the noise-free PHQ change delivered to PRQ, including scheduled hospital-level IPP.
         self.last_delta_PHQ_for_PRQ = np.zeros_like(self.arr_population_PHQ)
         self.last_delta_PHQ_from_IPP = np.zeros_like(self.arr_population_PHQ)
         self._last_hospital_ipp_dt = None
-        # 2026-10-02: 신규 cancer patient의 1회성 recognition 대상을 Simulation-level Boolean 배열로 관리한다.
         self.arr_population_is_new_cancerpatient = np.full(self.num_population, False)
-        # 2026-09-28: 사람별 active cancer 종료 timestep; -1은 현재 non-cancer 상태를 뜻한다.
         self.arr_active_cancer_end_dt = np.full(self.num_population, -1, dtype=int)
 
-        # 2026-09-16: timestep별 병원 실제 선택량을 저장하여 VOR를 계산
-        self.arr_hospital_volume = np.zeros((self.parameter_set.max_dt, self.num_hospital), dtype=int)
-        # 2026-09-18: base_OHQ와 분리된 VOR 품질 성분은 매 timestep 재계산하며 누적하지 않음
+        # 2026-12-09: VOR and action are the only retained multiplicative OHQ components.
         self.vor_OHQ = np.zeros(self.num_hospital)
         # VOR Gamma weights
         lags = np.arange(1, self.parameter_set.vor_K + 1)
-
-        # self.vor_weights = gamma.pdf(
-        #     lags,
-        #     a=self.parameter_set.gamma_alpha,
-        #     scale=self.parameter_set.gamma_beta
-        # )
 
         # 2026-11-09: VOR weights를 inverse-gamma로 변경
         self.vor_weights = invgamma.pdf(
@@ -310,8 +286,6 @@ class Simulation:
             (self.parameter_set.max_dt, self.num_hospital), dtype=float
         )
         self.action_OHQ = np.zeros(self.num_hospital, dtype=float)
-        # 2026-10-06: Version 1의 reinvestment 항은 아직 구현하지 않아 항상 0으로 유지한다.
-        self.reinvestment_OHQ = np.zeros(self.num_hospital, dtype=float)
 
         action_effect_K = int(self.parameter_set.action_effect_K) # time lag
         action_alpha = float(self.parameter_set.action_inv_gamma_alpha) #inverse gamma function의 param
@@ -366,10 +340,8 @@ class Simulation:
         self.initial_population_PHQ = self.arr_population_PHQ.copy()
         self.initial_population_PRQ = self.arr_population_PRQ.copy()
         self.initial_population_choice_prob = self.arr_population_choice_prob.copy()
-        self.initial_base_OHQ = self.base_OHQ.copy()
         self.initial_vor_OHQ = self.vor_OHQ.copy()
         self.initial_action_OHQ = self.action_OHQ.copy()
-        self.initial_reinvestment_OHQ = self.reinvestment_OHQ.copy()
 
     def create_Cities(self):
         self.arr_City_NM = self.df_city_info.SIDO_NM.values
@@ -478,8 +450,6 @@ class Simulation:
                     'coord' :       random_coords[idx_person_incity],
                     'dict_parameter_initial_PRQ' : self.parameter_set.dict_parameter_initial_PRQ,
 
-                    'sigma_OHQ' :   self.parameter_set.sigma_OHQ,
-                    'sigma_OHQ' :   self.parameter_set.sigma_OHQ,
                     'sigma_PRQ' :   self.parameter_set.sigma_PRQ,
 
                     'beta_PQ' :     self.parameter_set.beta_PQ,
@@ -541,12 +511,8 @@ class Simulation:
         self.achv_population_PHQ = np.full((self.parameter_set.max_dt, self.num_population, self.num_hospital), 0.0)
         self.achv_population_True_Utility = np.full((self.parameter_set.max_dt, self.num_population, self.num_hospital), 0.0)
         self.achv_OHQ = np.full((self.parameter_set.max_dt, self.num_hospital), 0.0)
-        # 2026-09-18: 총 OHQ를 base/VOR 성분으로 분해해 확인할 수 있도록 archive를 추가
-        self.achv_base_OHQ = np.zeros((self.parameter_set.max_dt, self.num_hospital))
         self.achv_vor_OHQ = np.zeros((self.parameter_set.max_dt, self.num_hospital))
         self.achv_action_OHQ = np.zeros((self.parameter_set.max_dt, self.num_hospital))
-        # 2026-10-06: Version 1의 OHQ 분해를 위해 현재 0인 reinvestment 성분도 archive한다.
-        self.achv_reinvestment_OHQ = np.zeros((self.parameter_set.max_dt, self.num_hospital))
 
         self.achv_population_choice_prob[0] = self.arr_population_choice_prob  # [2026-09-07 calculate choice probability]: Simulation-level choice probability archive 초기화
         self.achv_mean_hospital_choice_prob[0] = np.mean(self.arr_population_choice_prob, axis=0)  # [2026-09-16] : VOR을 사용하기 위한 timestep별 병원 선택량 초기화
@@ -554,10 +520,8 @@ class Simulation:
             self.achv_population_PRQ[0,idx_person] = self.arr_Person[idx_person].PRQ
             self.achv_population_PHQ[0,idx_person] = self.arr_Person[idx_person].PHQ
         self.achv_OHQ[0] = self.df_Hospital_info.OQ_objective_quality.values
-        self.achv_base_OHQ[0] = self.base_OHQ
         self.achv_vor_OHQ[0] = self.vor_OHQ
         self.achv_action_OHQ[0] = self.action_OHQ
-        self.achv_reinvestment_OHQ[0] = self.reinvestment_OHQ
 
 
     def update_Archive(self, dt):
@@ -568,34 +532,14 @@ class Simulation:
             self.achv_population_PRQ[dt,idx_person] = self.arr_Person[idx_person].PRQ
             self.achv_population_PHQ[dt,idx_person] = self.arr_Person[idx_person].PHQ
         self.achv_OHQ[dt] = self.df_Hospital_info.OQ_objective_quality.values
-        # 2026-09-18: 해당 timestep의 base/VOR OHQ 성분을 총 OHQ와 함께 저장
-        self.achv_base_OHQ[dt] = self.base_OHQ
         self.achv_vor_OHQ[dt] = self.vor_OHQ
         self.achv_action_OHQ[dt] = self.action_OHQ
-        self.achv_reinvestment_OHQ[dt] = self.reinvestment_OHQ
 
     # Initial Setting
     def set_OHQ(self):
-        # 2026-09-21: base OHQ는 기존 calibrated PRQ(0~5)를 0~1로 정규화한 지역값 주변에서 한 번만 생성한다.
-        # initial_PRQ_by_region = np.asarray(
-        #     list(self.parameter_set.dict_parameter_initial_PRQ.values()), dtype=float
-        # ) / 3.0
-        # self.base_OHQ = np.clip(
-        #     initial_PRQ_by_region[self.arr_hospital_region]
-        #     + np.random.normal(0.0, self.parameter_set.sigma_base_OHQ, self.num_hospital),
-        #     0.0,
-        #     1.0,
-        # )
-        
-        # 2026-10-08: PHQ-driven PRQ mode에서는 모든 병원의 고정 base OHQ를 1.0으로 둔다.
-        if self.parameter_set.quality_model_version == 'phq_driven_prq':
-            self.base_OHQ = np.ones(self.num_hospital)
-        else:
-            # 기존 기본 동작을 보존한다.
-            self.base_OHQ = np.ones(self.num_hospital)
+        # 2026-12-09: reset exactly the VOR and action components of OHQ = (1 + VOR) * (1 + action).
         self.vor_OHQ.fill(0.0)
         self.action_OHQ.fill(0.0)
-        self.reinvestment_OHQ.fill(0.0)
         # 2026-12-02: a new episode must permit its own first scheduled IPP update.
         self._last_hospital_ipp_dt = None
         # 2026-12-02: discard the prior episode's PHQ transition snapshot before creating a new episode.
@@ -615,24 +559,15 @@ class Simulation:
             ),
             self.min_quality, self.max_quality
         )
-        if self.parameter_set.quality_model_version == 'phq_driven_prq':
-            # 2026-10-08: calibrated PRQ는 immutable baseline으로 보관하고, choice용 PRQ는 별도 mutable copy로 둔다.
-            calibrated_PRQ = np.asarray(
-                list(self.parameter_set.dict_parameter_phq_driven_PRQ.values()), dtype=float
-            )
-            self.arr_population_initial_PRQ = np.broadcast_to(
-                calibrated_PRQ[np.newaxis, :], (self.num_population, self.num_region)
-            ).copy()
-            self.arr_population_initial_PRQ.setflags(write=False)
-            self.arr_population_PRQ[:] = self.arr_population_initial_PRQ
-        else:
-            initial_PRQ = np.asarray(list(self.parameter_set.dict_parameter_initial_PRQ.values()))
-            self.arr_population_PRQ[:] = np.clip(
-                initial_PRQ[np.newaxis, :] + np.random.normal(
-                    0, self.parameter_set.sigma_PRQ, (self.num_population, self.num_region)
-                ),
-                self.min_quality, self.max_quality
-            )
+        # 2026-12-09: initialize the sole mutable PRQ state from its immutable calibrated PHQ-driven baseline.
+        calibrated_PRQ = np.asarray(
+            list(self.parameter_set.dict_parameter_phq_driven_PRQ.values()), dtype=float
+        )
+        self.arr_population_initial_PRQ = np.broadcast_to(
+            calibrated_PRQ[np.newaxis, :], (self.num_population, self.num_region)
+        ).copy()
+        self.arr_population_initial_PRQ.setflags(write=False)
+        self.arr_population_PRQ[:] = self.arr_population_initial_PRQ
 
         # 2026-09-11: Shapely Point.distance와 동일한 평면 좌표 거리식을 broadcasting으로 계산
         person_coords = np.array([[coord.x, coord.y] for coord in self.df_Person_info.coord.values])
@@ -654,12 +589,11 @@ class Simulation:
         # 2026-09-11: region 거리효과(P, R)를 choice utility에서 사용할 hospital 축(P, H)으로만 매핑
         self.arr_distance_effect_region_hospital = self.arr_distance_effect_region[:, self.arr_hospital_region]
 
-        if self.parameter_set.quality_model_version == 'phq_driven_prq':
-            if self.parameter_set.validate_phq_driven_prq and not np.array_equal(
-                self.arr_population_PRQ, self.arr_population_initial_PRQ
-            ):
-                raise AssertionError("PHQ-driven PRQ must equal its calibrated baseline at episode start.")
-            self.calculate_phq_driven_prq_choice_prob_region()
+        if self.parameter_set.validate_phq_driven_prq and not np.array_equal(
+            self.arr_population_PRQ, self.arr_population_initial_PRQ
+        ):
+            raise AssertionError("PHQ-driven PRQ must equal its calibrated baseline at episode start.")
+        self.calculate_phq_driven_prq_choice_prob_region()
 
         # 2026-09-11: archive 호환에 필요한 상태만 shared population 배열의 row view로 연결
         for idx_person, person in enumerate(self.arr_Person):
@@ -697,8 +631,6 @@ class Simulation:
 
     def update_PRQ_from_PHQ(self, dt=None):
         """Update mutable PRQ from each region's actual before/after maximum PHQ difference."""
-        if self.parameter_set.quality_model_version != 'phq_driven_prq':
-            return
         # 2026-12-02: PRQ uses the realized regional maximum-PHQ difference, including Gaussian WOM noise and IPP.
         # 2026-12-02: use the complete realized PHQ transition, including WOM noise and IPP, rather than an intermediate noise-free delta.
         if self.phq_before_for_PRQ is None:
@@ -751,12 +683,6 @@ class Simulation:
 
     # [2026-09-07 calculate choice probability]: 모든 person의 utility를 (P, H) NumPy 연산으로 계산
     def calculate_utility_all(self):
-        if self.parameter_set.quality_model_version != 'phq_driven_prq':
-            arr_PRQ_hospital = self.arr_population_PRQ[:, self.arr_hospital_region]
-            self.arr_utility_region = (
-                arr_PRQ_hospital * self._beta_PRQ()
-                + self.arr_distance_effect_region_hospital * self.parameter_set.beta_d
-            )
         self.arr_utility_hospital = (
             self.arr_population_PHQ * self._beta_PHQ()
             + self.arr_distance_effect_hospital * self.parameter_set.beta_d
@@ -765,64 +691,29 @@ class Simulation:
     # [2026-09-07 calculate choice probability]: 모든 person의 2-stage/standard logit choice probability를 NumPy로 계산
     def calculate_choice_prob_all(self):
         self.calculate_utility_all()
+        self.calculate_phq_driven_prq_choice_prob_region()
+        self.arr_population_choice_prob_region = (
+            self.arr_population_choice_prob_region_by_region[:, self.arr_hospital_region]
+        )
 
-        if self.parameter_set.pi != 0 or self.parameter_set.quality_model_version == 'phq_driven_prq':
-            if self.parameter_set.quality_model_version == 'phq_driven_prq':
-                # 2026-10-08: PHQ-driven PRQ의 regional probability는 최신 mutable PRQ를 사용한다.
-                self.calculate_phq_driven_prq_choice_prob_region()
-                self.arr_population_choice_prob_region = (
-                    self.arr_population_choice_prob_region_by_region[:, self.arr_hospital_region]
-                )
-            else:
-                exp_u_region = np.exp(self.arr_utility_region)
-                regional_denominator = np.sum(
-                    exp_u_region[:, self.idx_representative_hospital_by_region], axis=1
-                )
-                self.arr_population_choice_prob_region = exp_u_region / regional_denominator[:, np.newaxis]
-
-            exp_u_hospital = np.exp(self.arr_utility_hospital * self.parameter_set.pi)
-            sum_exp_by_region = np.zeros((self.num_population, self.num_region))
-            np.add.at(
-                sum_exp_by_region,
-                (np.arange(self.num_population)[:, np.newaxis], self.arr_hospital_region[np.newaxis, :]),
-                exp_u_hospital
-            )
-            self.arr_population_choice_prob_hospital = (
-                exp_u_hospital / sum_exp_by_region[:, self.arr_hospital_region]
-            )
-            self.arr_population_choice_prob[:] = (
-                self.arr_population_choice_prob_region
-                * self.arr_population_choice_prob_hospital
-            )
-            if self.parameter_set.quality_model_version == 'phq_driven_prq':
-                if self.parameter_set.validate_phq_driven_prq and not np.allclose(
-                    self.arr_population_choice_prob.sum(axis=1), 1.0
-                ):
-                    raise AssertionError("PHQ-driven PRQ hospital choice probabilities must sum to one.")
-        else:
-            exp_u_hospital = np.exp(self.arr_utility_hospital)
-            inf_mask = exp_u_hospital == np.inf
-            if np.any(inf_mask):
-                non_inf_mask = ~inf_mask
-                if np.any(~np.any(non_inf_mask, axis=1)):
-                    raise ValueError("max() arg is an empty sequence")
-                first_non_inf = np.argmax(non_inf_mask, axis=1)
-                replacement = exp_u_hospital[np.arange(self.num_population), first_non_inf]
-                # [2026-09-07 calculate choice probability]: Python max와 같은 NaN 비교 순서를 hospital 축에서만 재현
-                for idx_hospital in range(self.num_hospital):
-                    candidate = exp_u_hospital[:, idx_hospital]
-                    replacement = np.where(
-                        non_inf_mask[:, idx_hospital] & (candidate > replacement),
-                        candidate, replacement
-                    )
-                exp_u_hospital[inf_mask] = np.broadcast_to(
-                    replacement[:, np.newaxis], exp_u_hospital.shape
-                )[inf_mask]
-            self.arr_population_choice_prob_hospital = (
-                exp_u_hospital / np.sum(exp_u_hospital, axis=1, keepdims=True)
-            )
-            self.arr_population_choice_prob[:] = self.arr_population_choice_prob_hospital
-
+        exp_u_hospital = np.exp(self.arr_utility_hospital * self.parameter_set.pi)
+        sum_exp_by_region = np.zeros((self.num_population, self.num_region))
+        np.add.at(
+            sum_exp_by_region,
+            (np.arange(self.num_population)[:, np.newaxis], self.arr_hospital_region[np.newaxis, :]),
+            exp_u_hospital
+        )
+        self.arr_population_choice_prob_hospital = (
+            exp_u_hospital / sum_exp_by_region[:, self.arr_hospital_region]
+        )
+        self.arr_population_choice_prob[:] = (
+            self.arr_population_choice_prob_region
+            * self.arr_population_choice_prob_hospital
+        )
+        if self.parameter_set.validate_phq_driven_prq and not np.allclose(
+            self.arr_population_choice_prob.sum(axis=1), 1.0
+        ):
+            raise AssertionError("PHQ-driven PRQ hospital choice probabilities must sum to one.")
 
     def set_person_neighbors(self):
         coords_people = np.array([[point.x, point.y] for point in self.df_Person_info.coord.values])
@@ -917,13 +808,6 @@ class Simulation:
         return S_r
 
     # [2026-09-07 WOM]: timestep 시작 PRQ 기준 region 평균으로 N_r을 synchronous 계산
-    # 2026-09-30 현재 사용하지 않음(indirect effect 삭제)
-    # def calculate_N_r_all(self):
-    #     mean_PRQ_by_region = np.array([
-    #         np.mean(self.arr_population_PRQ[idx_person], axis=0)
-    #         for idx_person in self.idx_person_by_region
-    #     ])
-    #     return self.parameter_set.mu_rn * (mean_PRQ_by_region[self.arr_population_region] - self.arr_population_PRQ)
 
     def calculate_recognition_all(self, dt):
         """Calculate one-time cancer-patient recognition effects without Person-level math."""
@@ -935,10 +819,7 @@ class Simulation:
             return E_h, E_r
 
         chosen_hospital = self.df_Person_info.idx_chosen_hospital.to_numpy()[idx_new_patient]
-        chosen_region = self.df_Person_info.idx_region_chosen_hospital.to_numpy()[idx_new_patient]
-        if np.any(chosen_hospital < 0) or (
-            self.parameter_set.quality_model_version != 'phq_driven_prq' and np.any(chosen_region < 0)
-        ):
+        if np.any(chosen_hospital < 0):
             raise ValueError("New cancer patient must choose a hospital before recognition.")
 
         objective_quality = self.df_Hospital_info.OQ_objective_quality.to_numpy()
@@ -948,14 +829,6 @@ class Simulation:
             * (objective_quality[chosen_hospital] - self.arr_population_PHQ[idx_new_patient, chosen_hospital])
             + recognition_noise_h
         )
-        if self.parameter_set.quality_model_version != 'phq_driven_prq':
-            recognition_noise_r = np.random.normal(0, self.parameter_set.sigma_recog, len(idx_new_patient))
-            E_r[idx_new_patient, chosen_region] = (
-                self.parameter_set.mu_recog
-                * (objective_quality[chosen_hospital] - self.arr_population_PRQ[idx_new_patient, chosen_region])
-                + recognition_noise_r
-            )
-
         # 2026-10-02: recognition을 한 번 적용한 즉시 Simulation/Person의 신규 flag를 함께 해제한다.
         self.arr_population_is_new_cancerpatient[idx_new_patient] = False
         for idx_person in idx_new_patient:
@@ -967,19 +840,12 @@ class Simulation:
         # 2026-12-02: reset the per-timestep IPP diagnostic before WOM/recognition creates its PRQ-delivered PHQ delta.
         self.last_delta_PHQ_from_IPP.fill(0.0)
         C_h, S_h = self.calculate_C_h(), self.calculate_S_h()
-        if self.parameter_set.quality_model_version == 'phq_driven_prq':
-            # 2026-10-06: Version 1은 regional WOM과 regional recognition을 계산·반영하지 않는다.
-            # C_r = np.zeros((self.num_population, self.num_region))
-            # S_r = np.zeros((self.num_population, self.num_region))
-            C_r, S_r = self.calculate_C_r(), self.calculate_S_r()
-        else:
-            # C_r, S_r, N_r = self.calculate_C_r(), self.calculate_S_r(), self.calculate_N_r_all()
-            C_r, S_r = self.calculate_C_r(), self.calculate_S_r()
+        # 2026-12-09: the sole model retains its current regional WOM contribution to mutable PRQ.
+        C_r, S_r = self.calculate_C_r(), self.calculate_S_r()
 
         # 2026-10-02: Person.PHQ/PRQ_recognition 호출 대신 population-level recognition 효과를 사용한다.
         E_h, E_r = self.calculate_recognition_all(dt)
 
-        # 2026-10-06: Version 1 PHQ는 초기화와 동일하게 [0, 3] 범위로 제한한다.
         PHQ_upper_bound = self.max_quality
         previous_PHQ = self.arr_population_PHQ.copy()
         phq_update_without_wom_noise = previous_PHQ + C_h + S_h + E_h
@@ -992,32 +858,17 @@ class Simulation:
             phq_update_without_wom_noise + np.random.normal(0, self.parameter_set.sigma_wom, self.arr_population_PHQ.shape),
             self.min_quality, PHQ_upper_bound
         )
-        if self.parameter_set.quality_model_version == 'phq_driven_prq':
-            # 2026-10-06: PRQ는 noise를 포함한 모든 timestep update를 건너뛰고 초기 calibrated 값 그대로 유지한다.
-            new_PRQ = self.arr_population_PRQ.copy()
-            # 2026-10-28: WOM update에도 PRQ 다시 적용
-            new_PRQ = np.clip(
-                # self.arr_population_PRQ + C_r + S_r + N_r + E_r + np.random.normal(0, self.parameter_set.sigma_wom, self.arr_population_PRQ.shape),
-                self.arr_population_PRQ + C_r + S_r + E_r + np.random.normal(0, self.parameter_set.sigma_wom, self.arr_population_PRQ.shape),
-                self.min_quality, self.max_quality
-            )
-        else:
-            new_PRQ = np.clip(
-                # self.arr_population_PRQ + C_r + S_r + N_r + E_r + np.random.normal(0, self.parameter_set.sigma_wom, self.arr_population_PRQ.shape),
-                self.arr_population_PRQ + C_r + S_r + E_r + np.random.normal(0, self.parameter_set.sigma_wom, self.arr_population_PRQ.shape),
-                self.min_quality, self.max_quality
-            )
-        # 2026-10-28 : PRQ update가 이제 wom에서도 일어남
-        # if self.parameter_set.quality_model_version == 'phq_driven_prq' and self.parameter_set.validate_phq_driven_prq:
-        #     if not np.array_equal(new_PRQ, self.arr_population_PRQ):
-        #         raise AssertionError("PHQ-driven PRQ changed outside update_PRQ_from_PHQ().")
-        # 2026-10-08: PRQ update가 지역별 평균이 아닌 실제 hospital PHQ 변화량 합을 사용하도록 보관한다.
+        new_PRQ = np.clip(
+            self.arr_population_PRQ + C_r + S_r + E_r
+            + np.random.normal(0, self.parameter_set.sigma_wom, self.arr_population_PRQ.shape),
+            self.min_quality, self.max_quality
+        )
+        # 2026-12-09: PRQ remains the sole model's mutable WOM and PHQ-driven regional state.
         self.last_delta_PHQ = new_PHQ - previous_PHQ
         self.arr_population_PHQ[:], self.arr_population_PRQ[:] = new_PHQ, new_PRQ
 
         for idx_person, person in enumerate(self.arr_Person):
             person.C_h[dt], person.S_h[dt], person.E_h[dt] = C_h[idx_person], S_h[idx_person], E_h[idx_person]
-            # person.C_r[dt], person.S_r[dt], person.N_r[dt], person.E_r[dt] = C_r[idx_person], S_r[idx_person], N_r[idx_person], E_r[idx_person]
             person.C_r[dt], person.S_r[dt], person.E_r[dt] = C_r[idx_person], S_r[idx_person], E_r[idx_person]
             person.Q_h[dt], person.Q_r[dt] = new_PHQ[idx_person], new_PRQ[idx_person]
             # 2026-11-24: retain shared row views so later vectorized IPP updates stay visible through Person.PHQ/PRQ.
@@ -1065,11 +916,8 @@ class Simulation:
         for idx_person in self.idx_new_patient:
             self.arr_Person[idx_person].is_cancerpatient = True
             self.arr_Person[idx_person].is_new_cancerpatient = True
-            if self.parameter_set.quality_model_version == 'phq_driven_prq':
-                # 2026-10-06: Version 1 신규 환자는 고정 P(region)가 반영된 Simulation-level choice probability로 병원을 선택한다.
-                self.arr_Person[idx_person].choice_prob = self.arr_population_choice_prob[idx_person].copy()
-            else:
-                self.arr_Person[idx_person].calculate_choice_prob()
+            # 2026-12-09: new patients always select from the simulation-level PHQ-driven PRQ probability.
+            self.arr_Person[idx_person].choice_prob = self.arr_population_choice_prob[idx_person].copy()
             self.arr_Person[idx_person].choose_hospital()
             self.arr_population_CancerOrNot[idx_person] = True
             # 2026-09-28: dt부터 dt + cancer_duration - 1까지 active이며, 종료 timestep부터 expire_active_cancerpatients가 해제한다.
@@ -1083,34 +931,15 @@ class Simulation:
     def run_simulation(self):
         for dt in tqdm(range(self.parameter_set.max_dt)):
             self.advance_one_timestep(dt)
-
-    # Scale Effect, 환자 선택에 따른 scale effect만 있는 version (naive version)
-    # 2026-09-30 기준 사용 x
-    # def scale_effect(self, dt):
-    #     mean_hospital_choice_prob = np.mean(self.achv_population_choice_prob[dt-1], axis=0)
-    #     surplus_choice_prob = mean_hospital_choice_prob - np.mean(mean_hospital_choice_prob)
-    #     boundary_smoothing_factor = np.abs(np.array([
-    #                                 np.min((self.df_Hospital_info.OQ_objective_quality.values[i] - self.min_quality, 
-    #                                     self.max_quality - self.df_Hospital_info.OQ_objective_quality.values[i]))
-    #                                     for i in range(len(self.df_Hospital_info))])) / \
-    #                                     (self.max_quality - self.min_quality) * 2 # (0~1)
-
-    #     new_OHQ = (1 + surplus_choice_prob * self.parameter_set.mu_scale * boundary_smoothing_factor) * \
-    #                 self.df_Hospital_info.OQ_objective_quality.values
-    #     new_OHQ[np.where(new_OHQ>self.max_quality)] = self.max_quality
-    #     new_OHQ[np.where(new_OHQ<self.min_quality)] = self.min_quality
-    #     self.df_Hospital_info.OQ_objective_quality = new_OHQ
     
     def calculate_virtual_choice_prob(self):
         """Create the fixed pseudo-history used only before enough observed choices exist."""
         # 2026-09-21: PHQ/OHQ 없이 calibrated 초기 PRQ와 사람-지역 거리로 region choice probability를 계산
         # 2026-10-06: Version 1 VOR prehistory도 고정 calibrated PRQ와 같은 지역 attractiveness를 사용한다.
-        initial_PRQ_source = (
-            self.parameter_set.dict_parameter_phq_driven_PRQ
-            if self.parameter_set.quality_model_version == 'phq_driven_prq'
-            else self.parameter_set.dict_parameter_initial_PRQ
+        # 2026-12-09: virtual VOR prehistory always uses the PHQ-driven PRQ calibrated baseline.
+        initial_PRQ = np.asarray(
+            list(self.parameter_set.dict_parameter_phq_driven_PRQ.values()), dtype=float
         )
-        initial_PRQ = np.asarray(list(initial_PRQ_source.values()), dtype=float)
         person_coords = np.array([[coord.x, coord.y] for coord in self.df_Person_info.coord.values])
         region_coords = np.array([
             [self.parameter_set.dict_crd_region[region].x, self.parameter_set.dict_crd_region[region].y]
@@ -1204,7 +1033,7 @@ class Simulation:
         self.action_OHQ = self.parameter_set.Q_amax * effective_action
 
     def update_total_OHQ(self):
-        # 2026-12-02: product OHQ represents complementary VOR and reinvestment effects without base_OHQ as an additive quality term.
+        # 2026-12-09: total OHQ is the retained multiplicative VOR/action model.
         new_OHQ = (1.0 + self.vor_OHQ) * (1.0 + self.action_OHQ)
         self.df_Hospital_info["OQ_objective_quality"] = np.clip(
             new_OHQ,
@@ -1216,6 +1045,10 @@ class Simulation:
     def Information_Provision_Policy(self, dt):
         if self.parameter_set.prov_type == 0:
             return
+
+        # 2026-12-09: regional IPP belonged to the retired legacy path; the sole model supports hospital IPP only.
+        if self.parameter_set.prov_type != 2:
+            raise ValueError("phq_driven_prq supports prov_type 0 (off) or 2 (hospital IPP) only.")
 
         if self.parameter_set.prov_type == 2:
             try:
@@ -1252,29 +1085,6 @@ class Simulation:
         )
         idx_info_prov = np.concatenate((idx_susceptible_info_prov, idx_patient_info_prov))
 
-        # Regional-level IPP
-        if self.parameter_set.prov_type == 1 and self.parameter_set.quality_model_version != 'phq_driven_prq':
-            # 2026-11-24: aggregate OHQ by Simulation region index to align regional means with PRQ columns.
-            current_ohq = self.df_Hospital_info['OQ_objective_quality'].to_numpy(dtype=float)
-            hospital_count_by_region = np.bincount(
-                self.arr_hospital_region, minlength=self.num_region
-            )
-            mean_ohq_by_region = np.bincount(
-                self.arr_hospital_region,
-                weights=current_ohq,
-                minlength=self.num_region,
-            ) / hospital_count_by_region
-            noise = np.random.normal(
-                loc=0.0,
-                scale=self.parameter_set.sigma_ip,
-                size=(len(idx_info_prov), self.num_region),
-            )
-            self.arr_population_PRQ[idx_info_prov, :] = np.clip(
-                mean_ohq_by_region[np.newaxis, :] + noise,
-                self.min_quality,
-                self.max_quality,
-            )
-        
         # Hospital-level IPP
         if self.parameter_set.prov_type == 2:
             # 2026-12-02: record the actual clipped IPP PHQ change and deliver it once with WOM/recognition's noise-free PRQ delta.
@@ -1309,11 +1119,9 @@ class Simulation:
         self.VOR_effect(self.parameter_set.Q_vmax, dt)
         # 2026-10-08: PHQ-driven PRQ mode에서도 기존 병원 action의 지연 효과를 반영한다.
         self.investment_effect(hospital_action, dt)
-        self.reinvestment_OHQ[:] = self.action_OHQ
         self.update_total_OHQ()
-        # 2026-12-02: snapshot PHQ before WOM, recognition, Gaussian WOM noise, and IPP for the realized maximum-PHQ PRQ update.
-        if self.parameter_set.quality_model_version == 'phq_driven_prq':
-            self.phq_before_for_PRQ = self.arr_population_PHQ.copy()
+        # 2026-12-09: snapshot PHQ before every sole-model WOM/recognition/IPP transition.
+        self.phq_before_for_PRQ = self.arr_population_PHQ.copy()
         self.update_WOM_all(dt)
 
         if self.parameter_set.prov_type > 0:
@@ -1353,8 +1161,6 @@ class Hospital:
         self.nm_city = ""
         self.nm_hospital = ""
 
-        self.OQ_obj_quality = 0
-        
         self.coord = parameter_set.coord
 
 class Person:
@@ -1380,7 +1186,6 @@ class Person:
         self.dict_parameter_initial_PRQ = parameter_set.dict_parameter_initial_PRQ
         self.PHQ = np.array([])
         self.PRQ = np.array([])
-        self.sigma_OHQ = parameter_set.sigma_OHQ
         self.sigma_PRQ = parameter_set.sigma_PRQ
         
         self.arr_population_PHQ = parameter_set.arr_population_PHQ
@@ -1402,9 +1207,6 @@ class Person:
 
         # Utility, Choice
         # self.Utility = np.zeros(len(self.df_Hospital_info))
-
-        # [2026-09-07] recognition optimization
-        self.arr_OQ = self.df_Hospital_info['OQ_objective_quality'].values
 
         self.arr_utility_region = np.zeros(len(self.df_Hospital_info))
         self.arr_utility_hospital = np.zeros(len(self.df_Hospital_info))

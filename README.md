@@ -83,7 +83,8 @@ active cancer 종료 처리
 
 ### Quality components
 
-- **OHQ**: 병원의 객관적 품질입니다. 현재 total OHQ는 `base_OHQ + vor_OHQ + action_OHQ`를 quality 범위로 clip하여 계산합니다.
+<!-- 2026-12-09: document the retained multiplicative OHQ components after removal of obsolete additive state. -->
+- **OHQ**: 병원의 객관적 품질입니다. 현재 total OHQ는 `(1 + vor_OHQ) * (1 + action_OHQ)`를 `[1, max_quality]` 범위로 clip하여 계산합니다.
 - **PHQ**: 개인별 병원 인식 품질입니다. shape은 `(population, hospitals)`입니다.
 - **PRQ**: 개인별 지역 인식 품질입니다. shape은 `(population, regions)`입니다.
 - **VOR**: 과거 병원 평균 선택확률 history를 gamma weight로 집계하는 volume-outcome relationship 효과입니다.
